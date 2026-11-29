@@ -15,7 +15,7 @@ def render():
         "Register to access the Car Tracking application."
     )
 
-    with st.form("register_form", clear_on_submit=False):
+    with st.form("register_form", clear_on_submit=True):
         email = st.text_input(
             "Email",
             placeholder="user@example.com",
