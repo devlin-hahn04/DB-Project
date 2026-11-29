@@ -85,7 +85,8 @@ from backend.dao.road_segments import (
     RoadSegmentDeleteResponse,
     RoadSegmentFeatureCollection,
 )
-
+from backend.handler.analytics import AnalyticsHandler
+from backend.dao.analytics import DailyPingCountListResponse
 
 # ---------------------------------------------------------
 # Pydantic health response models
@@ -224,6 +225,30 @@ def auth_me(
     """Return the authenticated user's account information."""
 
     return auth_handler.current_user(token)
+
+
+# =========================================================
+# Phase III - Analytics Endpoints (Issue #45)
+# =========================================================
+
+analytics_handler = AnalyticsHandler()
+
+
+@app.get(
+    "/api/v1/analytics/daily-ping-counts",
+    response_model=DailyPingCountListResponse,
+    response_description="Daily vehicle ping counts returned successfully.",
+    responses={
+        500: {
+            "description": "Internal server error."
+        },
+    },
+    tags=["Analytics"],
+)
+def get_daily_ping_counts():
+    """Return the number of vehicle location pings per UTC calendar day."""
+
+    return analytics_handler.get_daily_ping_counts()
 
 
 # ---------------------------------------------------------
