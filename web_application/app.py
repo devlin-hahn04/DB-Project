@@ -16,6 +16,8 @@ from auth import (
 from views import login
 from views import register
 from views import dashboard
+from views import parking_areas
+from views import road_segments
 
 
 st.set_page_config(
@@ -62,7 +64,7 @@ def render_protected_navigation():
 
         page = st.radio(
             "Navigation",
-            ["Dashboard"],
+            ["Dashboard", "Parking Areas", "Road Segments"],
             key="protected_navigation",
         )
 
@@ -74,6 +76,12 @@ def render_protected_navigation():
 
     if page == "Dashboard":
         dashboard.render()
+
+    elif page == "Parking Areas":
+        parking_areas.render()
+
+    elif page == "Road Segments":
+        road_segments.render()
 
 
 def main():
