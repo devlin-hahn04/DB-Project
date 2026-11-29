@@ -7,6 +7,7 @@ Run from the project root:
 
 Uses only the isolated backend-test on 127.0.0.1:8001.
 Creates temporary rows and cleans them up (including auth test users).
+Includes Phase III analytics checks against independent PostgreSQL SQL.
 Do not run alongside database backup/restore tests.
 """
 
@@ -15,6 +16,8 @@ import os
 import subprocess
 import unittest
 import uuid
+from datetime import date
+from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -29,6 +32,8 @@ PA = API + "/parking-areas"
 T = API + "/trips"
 RS = API + "/road-segments"
 AUTH = API + "/auth"
+ANALYTICS = API + "/analytics"
+DAILY_PING_COUNTS = ANALYTICS + "/daily-ping-counts"
 MISSING = 999999999
 START = "2032-05-20T12:00:00Z"
 END = "2032-05-20T13:00:00Z"
@@ -153,6 +158,10 @@ EXPECTED = {
         "400": "Invalid query parameters.",
         "404": "vehicle_id does not exist.",
         "409": "Selected GPS history matches multiple trips.",
+        "500": "Internal server error.",
+    },
+    ("/api/v1/analytics/daily-ping-counts", "get"): {
+        "200": "Daily vehicle ping counts returned successfully.",
         "500": "Internal server error.",
     },
 }
@@ -418,6 +427,21 @@ class ProfessorGrader(unittest.TestCase):
             "GET", RS, params={"limit": 0}
         )[1]["count"]
 
+        # Baselines used by the final preservation test. The grader creates
+        # temporary rows in these resources and must leave the ETL dataset intact.
+        cls.initial_driver_count = http(
+            "GET", D, params={"limit": 0}
+        )[1]["count"]
+        cls.initial_vehicle_count = http(
+            "GET", V, params={"limit": 0}
+        )[1]["count"]
+        cls.initial_assignment_count = http(
+            "GET", A, params={"limit": 0}
+        )[1]["count"]
+        cls.initial_ping_count = http(
+            "GET", P, params={"limit": 0}
+        )[1]["count"]
+
     @classmethod
     def tearDownClass(cls):
         cls.cleanup()
@@ -593,7 +617,7 @@ class ProfessorGrader(unittest.TestCase):
     def test_01_openapi_exact_rubric(self):
         spec = self.call("GET", ROOT + "/openapi.json", 200)
 
-        self.assertEqual(sum(map(len, EXPECTED.values())), 117)
+        self.assertEqual(sum(map(len, EXPECTED.values())), 119)
 
         for (path, method), expected in EXPECTED.items():
             with self.subTest(path=path, method=method):
@@ -2034,14 +2058,27 @@ class ProfessorGrader(unittest.TestCase):
             "Creating/updating a separate Trip changed a seeded ETL Trip",
         )
 
-    def test_98_trip_count_preserved_at_end(self):
-        # Clean any remaining temporary resources before comparing with baseline.
+    def test_98_core_resource_counts_preserved_at_end(self):
+        # All tests that create core resources sort before test_98. Clean them
+        # before comparing counts so temporary E2E rows cannot pollute the dataset.
         self.cleanup()
-        current = self.call("GET", T, 200, params={"limit": 0})
-        self.assertEqual(
-            current["count"], self.initial_trip_count,
-            "Trip rows leaked or seeded Trip records were unexpectedly deleted",
+
+        baselines = (
+            (D, self.initial_driver_count, "Driver"),
+            (V, self.initial_vehicle_count, "Vehicle"),
+            (A, self.initial_assignment_count, "Vehicle Assignment"),
+            (P, self.initial_ping_count, "Location Ping"),
+            (T, self.initial_trip_count, "Trip"),
         )
+
+        for url, expected_count, label in baselines:
+            with self.subTest(resource=label):
+                current = self.call("GET", url, 200, params={"limit": 0})
+                self.assertEqual(
+                    current["count"],
+                    expected_count,
+                    f"{label} rows leaked or seeded {label} records were unexpectedly deleted",
+                )
 
     def test_99_parking_count_preserved_at_end(self):
         # All per-test addCleanup handlers should already have run.
@@ -4503,6 +4540,221 @@ finally:
             params=interval,
             detail="vehicle_id does not exist.",
         )
+
+    # -------------------------------------------------------
+    # Phase III - Issue #45: Daily ping count analytics
+    # -------------------------------------------------------
+
+    @staticmethod
+    def analytics_database_snapshot():
+        """Return independent daily aggregates from the isolated PostgreSQL DB.
+
+        The SQL deliberately uses DATE_TRUNC rather than copying the DAO's
+        ts::date expression. The timestamp column is UTC-naive by the Phase II
+        storage convention, so truncation groups the stored UTC calendar day.
+        """
+        script = r"""
+import json
+from backend.config.dbconfig import (
+    initialize_connection_pool, get_db_connection, close_connection_pool
+)
+
+initialize_connection_pool()
+try:
+    with get_db_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT current_database()')
+            database = cursor.fetchone()[0]
+            if database != 'cartracking_test':
+                raise RuntimeError('Refusing analytics verification outside cartracking_test')
+
+            cursor.execute(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_schema = 'public' "
+                "AND table_name = 'location_ping' AND column_name = 'ts'"
+            )
+            timestamp_column = cursor.fetchone()
+            if timestamp_column is None:
+                raise RuntimeError('location_ping.ts column was not found')
+
+            cursor.execute(
+                "SELECT DATE_TRUNC('day', ts)::date AS date, "
+                "COUNT(ping_id) AS count "
+                "FROM public.location_ping "
+                "GROUP BY DATE_TRUNC('day', ts) "
+                "ORDER BY date ASC"
+            )
+            items = [
+                {'date': row[0].isoformat(), 'count': row[1]}
+                for row in cursor.fetchall()
+            ]
+
+            cursor.execute('SELECT COUNT(*) FROM public.location_ping')
+            total = cursor.fetchone()[0]
+
+            print(json.dumps({
+                'database': database,
+                'timestamp_data_type': timestamp_column[0],
+                'items': items,
+                'total_pings': total,
+            }))
+finally:
+    close_connection_pool()
+"""
+        result = subprocess.run(
+            [
+                "docker", "compose", "--profile", "test", "exec", "-T",
+                "backend-test", "python", "-c", script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Independent daily-ping SQL verification failed: "
+                + result.stderr[-1600:]
+            )
+        return json.loads(result.stdout.strip())
+
+    def assert_daily_ping_response(self, response, database):
+        """Assert the exact public response contract against PostgreSQL."""
+        self.assertEqual(set(response), {"items", "count"})
+        self.assertIsInstance(response["items"], list)
+        self.assertIs(type(response["count"]), int)
+        self.assertGreaterEqual(response["count"], 0)
+        self.assertEqual(response["count"], len(response["items"]))
+
+        dates = []
+        for item in response["items"]:
+            self.assertEqual(set(item), {"date", "count"})
+            self.assertIsInstance(item["date"], str)
+            parsed_date = date.fromisoformat(item["date"])
+            self.assertEqual(parsed_date.isoformat(), item["date"])
+            self.assertIs(type(item["count"]), int)
+            self.assertGreater(item["count"], 0)
+            dates.append(parsed_date)
+
+        self.assertEqual(dates, sorted(dates), "Daily records are not chronological")
+        self.assertEqual(len(dates), len(set(dates)), "A calendar date appears more than once")
+        self.assertEqual(
+            response["items"],
+            database["items"],
+            "API daily aggregates differ from independent PostgreSQL aggregation",
+        )
+        self.assertEqual(
+            sum(item["count"] for item in response["items"]),
+            database["total_pings"],
+            "The daily aggregates do not account for every location_ping row",
+        )
+
+    def test_96_daily_ping_counts_match_postgresql_and_utc_days(self):
+        # First compare the untouched Phase I dataset with an independent SQL
+        # aggregation. This catches missing dates, duplicate dates, wrong counts,
+        # incorrect ordering, and totals that omit historical pings.
+        before_api = self.call("GET", DAILY_PING_COUNTS, 200)
+        before_db = self.analytics_database_snapshot()
+
+        self.assertEqual(before_db["database"], "cartracking_test")
+        self.assertEqual(
+            before_db["timestamp_data_type"],
+            "timestamp without time zone",
+            "The project UTC-naive timestamp storage convention changed",
+        )
+        self.assert_daily_ping_response(before_api, before_db)
+
+        # Insert out of chronological order and across UTC midnight. API input
+        # offsets must be normalized to UTC before PostgreSQL groups by date.
+        vehicle = self.new_vehicle()
+        pings = [
+            self.new_ping(vehicle["vehicle_id"], "2032-05-21T00:30:00Z"),
+            self.new_ping(vehicle["vehicle_id"], "2032-05-21T00:30:00+02:00"),
+            self.new_ping(vehicle["vehicle_id"], "2032-05-20T23:30:00-04:00"),
+        ]
+        self.assertEqual(
+            [ping["ts"] for ping in pings],
+            [
+                "2032-05-21T00:30:00Z",
+                "2032-05-20T22:30:00Z",
+                "2032-05-21T03:30:00Z",
+            ],
+            "Offset timestamps were not normalized to UTC before storage",
+        )
+
+        after_api = self.call("GET", DAILY_PING_COUNTS, 200)
+        after_db = self.analytics_database_snapshot()
+        self.assert_daily_ping_response(after_api, after_db)
+        self.assertEqual(
+            after_db["total_pings"],
+            before_db["total_pings"] + 3,
+            "The three temporary pings were not all included in the database total",
+        )
+
+        before_by_day = {item["date"]: item["count"] for item in before_api["items"]}
+        after_by_day = {item["date"]: item["count"] for item in after_api["items"]}
+        expected_by_day = dict(before_by_day)
+        expected_by_day["2032-05-20"] = expected_by_day.get("2032-05-20", 0) + 1
+        expected_by_day["2032-05-21"] = expected_by_day.get("2032-05-21", 0) + 2
+        self.assertEqual(
+            after_by_day,
+            expected_by_day,
+            "Pings were grouped by local/input date instead of their normalized UTC date",
+        )
+
+    def test_97_daily_ping_analytics_openapi_contract(self):
+        spec = self.call("GET", ROOT + "/openapi.json", 200)
+        path = "/api/v1/analytics/daily-ping-counts"
+        self.assertIn(path, spec["paths"])
+
+        operation = spec["paths"][path]["get"]
+        self.assertIn("Analytics", operation["tags"])
+        self.assertIn("200", operation["responses"])
+        self.assertIn("500", operation["responses"])
+        self.assertEqual(
+            operation["responses"]["200"]["description"],
+            "Daily vehicle ping counts returned successfully.",
+        )
+        self.assertEqual(
+            operation["responses"]["500"]["description"],
+            "Internal server error.",
+        )
+
+        response_schema = operation["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+        self.assertIn("$ref", response_schema)
+        self.assertEqual(
+            response_schema["$ref"].rsplit("/", 1)[-1],
+            "DailyPingCountListResponse",
+        )
+
+        list_schema = spec["components"]["schemas"]["DailyPingCountListResponse"]
+        self.assertEqual(set(list_schema["properties"]), {"items", "count"})
+        self.assertEqual(set(list_schema["required"]), {"items", "count"})
+        self.assertEqual(list_schema["properties"]["items"]["type"], "array")
+        self.assertEqual(
+            list_schema["properties"]["items"]["items"]["$ref"].rsplit("/", 1)[-1],
+            "DailyPingCountResponse",
+        )
+        self.assertEqual(list_schema["properties"]["count"]["type"], "integer")
+        self.assertEqual(list_schema["properties"]["count"]["minimum"], 0)
+
+        item_schema = spec["components"]["schemas"]["DailyPingCountResponse"]
+        self.assertEqual(set(item_schema["properties"]), {"date", "count"})
+        self.assertEqual(set(item_schema["required"]), {"date", "count"})
+        self.assertEqual(item_schema["properties"]["date"]["type"], "string")
+        self.assertEqual(item_schema["properties"]["date"]["format"], "date")
+        self.assertEqual(item_schema["properties"]["count"]["type"], "integer")
+        self.assertEqual(item_schema["properties"]["count"]["minimum"], 0)
+
+        # The acceptance criteria explicitly require PostgreSQL aggregation,
+        # not loading all ping rows and grouping them in application/frontend code.
+        dao_path = Path(__file__).resolve().parents[1] / "dao" / "analytics.py"
+        self.assertTrue(dao_path.is_file(), f"Analytics DAO is missing: {dao_path}")
+        dao_source = " ".join(dao_path.read_text(encoding="utf-8").lower().split())
+        self.assertIn("count(*) as count", dao_source)
+        self.assertIn("group by ts::date", dao_source)
+        self.assertIn("order by date asc", dao_source)
 
     # -------------------------------------------------------
     # Final Road Segment database preservation
