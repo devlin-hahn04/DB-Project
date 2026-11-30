@@ -4756,6 +4756,795 @@ finally:
         self.assertIn("group by ts::date", dao_source)
         self.assertIn("order by date asc", dao_source)
 
+
+    # -------------------------------------------------------
+    # Issue #44 - Vehicle Breadcrumb frontend integration
+    # -------------------------------------------------------
+
+    @staticmethod
+    def _load_issue44_breadcrumb_module():
+        """Load the real Streamlit breadcrumb module without running the app."""
+        import importlib.util
+        import sys
+
+        project_root = Path(__file__).resolve().parents[2]
+        web_root = project_root / "web_application"
+        module_path = web_root / "views" / "breadcrumb.py"
+
+        if not module_path.is_file():
+            raise AssertionError(
+                f"Issue #44 frontend module is missing: {module_path}"
+            )
+
+        module_name = "_cartracking_issue44_breadcrumb_under_test"
+        if module_name in sys.modules:
+            return sys.modules[module_name]
+
+        web_root_text = str(web_root)
+        if web_root_text not in sys.path:
+            sys.path.insert(0, web_root_text)
+
+        try:
+            spec = importlib.util.spec_from_file_location(
+                module_name,
+                module_path,
+            )
+            if spec is None or spec.loader is None:
+                raise AssertionError(
+                    f"Could not load breadcrumb module: {module_path}"
+                )
+
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+            return module
+
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
+
+    def test_98_issue44_breadcrumb_end_to_end_association_and_independent_routes(self):
+        """
+        Strict end-to-end check of the actual frontend data loaders,
+        per-ping trip association, Folium layers, and rendered table.
+
+        Uses real API requests against the isolated cartracking_test DB.
+        Only Streamlit's presentation calls are replaced with test doubles.
+        """
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import folium
+        from folium.plugins import MarkerCluster
+
+        breadcrumb = self._load_issue44_breadcrumb_module()
+
+        vehicle = self.new_vehicle()
+        vehicle_id = vehicle["vehicle_id"]
+        other_vehicle = self.new_vehicle()
+
+        # Create trips out of chronological order. Trips B and C overlap,
+        # while A and D are independent. D intentionally has one ping only.
+        trip_d = self.new_trip(
+            vehicle_id,
+            "2032-05-20T13:20:00Z",
+            "2032-05-20T13:40:00Z",
+        )
+        trip_a = self.new_trip(
+            vehicle_id,
+            "2032-05-20T12:00:00Z",
+            "2032-05-20T12:20:00Z",
+        )
+        trip_c = self.new_trip(
+            vehicle_id,
+            "2032-05-20T12:45:00Z",
+            "2032-05-20T13:15:00Z",
+        )
+        trip_b = self.new_trip(
+            vehicle_id,
+            "2032-05-20T12:30:00Z",
+            "2032-05-20T13:00:00Z",
+        )
+        other_trip = self.new_trip(
+            other_vehicle["vehicle_id"],
+            "2032-05-20T12:00:00Z",
+            "2032-05-20T14:00:00Z",
+        )
+
+        # Insert GPS pings deliberately out of chronological order.
+        # Coordinates are unique so accidental cross-trip lines are detectable.
+        outside_before = self.new_ping(
+            vehicle_id,
+            "2032-05-20T11:59:59Z",
+            point(-65.5300, 18.3900),
+        )
+        ping_c_end = self.new_ping(
+            vehicle_id,
+            "2032-05-20T13:15:00Z",
+            point(-65.4400, 18.4600),
+        )
+        ping_ambiguous = self.new_ping(
+            vehicle_id,
+            "2032-05-20T12:50:00Z",
+            point(-65.4600, 18.4400),
+        )
+        ping_a_end = self.new_ping(
+            vehicle_id,
+            "2032-05-20T12:20:00Z",
+            point(-65.4900, 18.4100),
+        )
+        ping_b_second = self.new_ping(
+            vehicle_id,
+            "2032-05-20T12:40:00Z",
+            point(-65.4700, 18.4300),
+        )
+        ping_d_single = self.new_ping(
+            vehicle_id,
+            "2032-05-20T13:30:00Z",
+            point(-65.4300, 18.4700),
+        )
+        ping_a_start = self.new_ping(
+            vehicle_id,
+            "2032-05-20T12:00:00Z",
+            point(-65.5000, 18.4000),
+        )
+        ping_c_middle = self.new_ping(
+            vehicle_id,
+            "2032-05-20T13:05:00Z",
+            point(-65.4500, 18.4500),
+        )
+        ping_b_first = self.new_ping(
+            vehicle_id,
+            "2032-05-20T12:35:00Z",
+            point(-65.4800, 18.4200),
+        )
+        unassigned_between_trips = self.new_ping(
+            vehicle_id,
+            "2032-05-20T12:25:00Z",
+            point(-65.4850, 18.4150),
+        )
+        unassigned_after_overlap = self.new_ping(
+            vehicle_id,
+            "2032-05-20T13:17:00Z",
+            point(-65.4350, 18.4650),
+        )
+        outside_after = self.new_ping(
+            vehicle_id,
+            "2032-05-20T13:40:01Z",
+            point(-65.4200, 18.4800),
+        )
+        other_vehicle_ping = self.new_ping(
+            other_vehicle["vehicle_id"],
+            "2032-05-20T12:50:00Z",
+            point(-65.4100, 18.4900),
+        )
+
+        class LocalAPIClient:
+            """Adapter that routes the real frontend loaders to the test API."""
+
+            @staticmethod
+            def get(path, params=None):
+                status, payload = http(
+                    "GET",
+                    ROOT + path,
+                    params=params,
+                )
+                if status != 200:
+                    raise AssertionError(
+                        f"Frontend GET {path} expected 200, "
+                        f"received {status}: {payload}"
+                    )
+                return payload
+
+            @staticmethod
+            def get_vehicle_trips(vehicle_id, limit=100, offset=0):
+                return LocalAPIClient.get(
+                    f"/api/v1/vehicles/{vehicle_id}/trips",
+                    params={"limit": limit, "offset": offset},
+                )
+
+        # Replace only authentication/session plumbing. The HTTP requests,
+        # handlers, DAOs, and PostgreSQL queries remain real.
+        breadcrumb.st = SimpleNamespace(session_state={})
+        start = datetime(2032, 5, 20, 12, 0, tzinfo=timezone.utc)
+        end = datetime(2032, 5, 20, 13, 40, tzinfo=timezone.utc)
+
+        with patch.object(
+            breadcrumb,
+            "get_authenticated_client",
+            return_value=LocalAPIClient(),
+        ):
+            trips = breadcrumb.load_vehicle_trips(vehicle_id)
+            items = breadcrumb.load_breadcrumb(vehicle_id, start, end)
+
+        expected_trip_ids = {
+            trip_a["trip_id"],
+            trip_b["trip_id"],
+            trip_c["trip_id"],
+            trip_d["trip_id"],
+        }
+        self.assertEqual(
+            {trip["trip_id"] for trip in trips},
+            expected_trip_ids,
+            "The frontend must retrieve every trip for the selected vehicle.",
+        )
+        self.assertNotIn(
+            other_trip["trip_id"],
+            {trip["trip_id"] for trip in trips},
+            "Trips belonging to another vehicle must never leak into the result.",
+        )
+
+        expected_selected_ping_ids = {
+            ping_a_start["ping_id"],
+            ping_a_end["ping_id"],
+            unassigned_between_trips["ping_id"],
+            ping_b_first["ping_id"],
+            ping_b_second["ping_id"],
+            ping_ambiguous["ping_id"],
+            ping_c_middle["ping_id"],
+            ping_c_end["ping_id"],
+            unassigned_after_overlap["ping_id"],
+            ping_d_single["ping_id"],
+        }
+        actual_ping_ids = {item["ping_id"] for item in items}
+
+        self.assertEqual(
+            actual_ping_ids,
+            expected_selected_ping_ids,
+            "The selected interval must include all and only this vehicle's "
+            "GPS pings inside the interval.",
+        )
+        self.assertNotIn(outside_before["ping_id"], actual_ping_ids)
+        self.assertNotIn(outside_after["ping_id"], actual_ping_ids)
+        self.assertNotIn(other_vehicle_ping["ping_id"], actual_ping_ids)
+
+        ordered_timestamps = [item["ts"] for item in items]
+        self.assertEqual(
+            ordered_timestamps,
+            sorted(ordered_timestamps),
+            "The frontend loader must receive chronological GPS history.",
+        )
+
+        (
+            matched_groups,
+            unassigned,
+            ambiguous,
+            assignments,
+            ordered_items,
+        ) = breadcrumb.associate_pings_with_trips(items, trips)
+
+        self.assertEqual(
+            [trip["trip_id"] for trip, _ in matched_groups],
+            [
+                trip_a["trip_id"],
+                trip_b["trip_id"],
+                trip_c["trip_id"],
+                trip_d["trip_id"],
+            ],
+            "Trip groups must be ordered by trip start time, not creation order.",
+        )
+
+        groups_by_trip = {
+            trip["trip_id"]: [item["ping_id"] for item in group]
+            for trip, group in matched_groups
+        }
+        self.assertEqual(
+            groups_by_trip,
+            {
+                trip_a["trip_id"]: [
+                    ping_a_start["ping_id"],
+                    ping_a_end["ping_id"],
+                ],
+                trip_b["trip_id"]: [
+                    ping_b_first["ping_id"],
+                    ping_b_second["ping_id"],
+                ],
+                trip_c["trip_id"]: [
+                    ping_c_middle["ping_id"],
+                    ping_c_end["ping_id"],
+                ],
+                trip_d["trip_id"]: [
+                    ping_d_single["ping_id"],
+                ],
+            },
+            "Each GPS ping must be assigned only to the trip whose interval "
+            "uniquely contains it.",
+        )
+
+        self.assertEqual(
+            {item["ping_id"] for item in unassigned},
+            {
+                unassigned_between_trips["ping_id"],
+                unassigned_after_overlap["ping_id"],
+            },
+        )
+        self.assertEqual(
+            [item["ping_id"] for item in ambiguous],
+            [ping_ambiguous["ping_id"]],
+            "A ping inside overlapping trip intervals must be ambiguous, "
+            "not arbitrarily assigned.",
+        )
+        self.assertEqual(len(ordered_items), len(expected_selected_ping_ids))
+        self.assertEqual(
+            [item["ts"] for item in ordered_items],
+            sorted(item["ts"] for item in items),
+        )
+
+        for ping in (ping_a_start, ping_a_end):
+            self.assertEqual(
+                assignments[ping["ping_id"]],
+                {"trip_id": trip_a["trip_id"], "association": "Matched"},
+            )
+        self.assertEqual(
+            assignments[ping_ambiguous["ping_id"]],
+            {"trip_id": None, "association": "Ambiguous"},
+        )
+        for ping in (unassigned_between_trips, unassigned_after_overlap):
+            self.assertEqual(
+                assignments[ping["ping_id"]],
+                {"trip_id": None, "association": "Unassigned"},
+            )
+
+        # Render the real Folium map and DataFrame while replacing only
+        # Streamlit's UI output methods.
+        class DummyColumn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        captured = {}
+        metrics = []
+        warnings = []
+        infos = []
+
+        fake_streamlit = SimpleNamespace(
+            subheader=lambda *args, **kwargs: None,
+            caption=lambda *args, **kwargs: None,
+            columns=lambda count: [DummyColumn() for _ in range(count)],
+            metric=lambda label, value: metrics.append((label, value)),
+            warning=lambda message, *args, **kwargs: warnings.append(message),
+            info=lambda message, *args, **kwargs: infos.append(message),
+            dataframe=lambda frame, **kwargs: captured.update(
+                table=frame.copy()
+            ),
+        )
+
+        def capture_map(map_object, **kwargs):
+            captured["map"] = map_object
+            return {}
+
+        render_result = {
+            "plate_number": vehicle["plate_number"],
+            "start": start,
+            "end": end,
+            "items": items,
+            "trips": trips,
+        }
+
+        with (
+            patch.object(breadcrumb, "st", fake_streamlit),
+            patch.object(
+                breadcrumb,
+                "create_base_map",
+                return_value=folium.Map(
+                    location=[18.2, -67.1],
+                    zoom_start=10,
+                ),
+            ),
+            patch.object(breadcrumb, "st_folium", side_effect=capture_map),
+        ):
+            breadcrumb.render_breadcrumb(render_result)
+
+        self.assertIn("map", captured, "The breadcrumb map was not rendered.")
+        self.assertIn("table", captured, "The GPS history table was not rendered.")
+
+        map_object = captured["map"]
+        trip_layers = {
+            child.layer_name: child
+            for child in map_object._children.values()
+            if isinstance(child, folium.FeatureGroup)
+        }
+
+        expected_layer_names = {
+            f"Trip {trip_a['trip_id']}",
+            f"Trip {trip_b['trip_id']}",
+            f"Trip {trip_c['trip_id']}",
+            f"Trip {trip_d['trip_id']}",
+        }
+        self.assertEqual(
+            set(trip_layers),
+            expected_layer_names,
+            "Every matched trip must have its own independently toggleable map layer.",
+        )
+
+        all_route_coordinates = []
+        for trip, group in matched_groups:
+            layer = trip_layers[f"Trip {trip['trip_id']}"]
+            route_lines = [
+                child
+                for child in layer._children.values()
+                if isinstance(child, folium.PolyLine)
+            ]
+            trip_markers = [
+                child
+                for child in layer._children.values()
+                if isinstance(child, folium.CircleMarker)
+            ]
+
+            expected_coordinates = [
+                breadcrumb.ping_coordinates(item)
+                for item in sorted(
+                    group,
+                    key=lambda item: (
+                        breadcrumb.parse_timestamp(item["ts"]),
+                        item["ping_id"],
+                    ),
+                )
+            ]
+
+            if len(group) >= 2:
+                self.assertEqual(
+                    len(route_lines),
+                    1,
+                    "A trip with multiple GPS pings must have exactly one route line.",
+                )
+                self.assertEqual(
+                    route_lines[0].locations,
+                    expected_coordinates,
+                    "A route line may contain only its own trip's chronologically "
+                    "ordered coordinates.",
+                )
+                self.assertEqual(
+                    len(trip_markers),
+                    2,
+                    "A multi-ping trip must have separate start and end markers.",
+                )
+                all_route_coordinates.extend(route_lines[0].locations)
+            else:
+                self.assertEqual(
+                    route_lines,
+                    [],
+                    "A one-ping trip must not produce a misleading route line.",
+                )
+                self.assertEqual(
+                    len(trip_markers),
+                    1,
+                    "A one-ping trip must be represented by one marker.",
+                )
+
+        unmatched_coordinates = {
+            tuple(breadcrumb.ping_coordinates(item))
+            for item in unassigned + ambiguous
+        }
+        self.assertTrue(
+            unmatched_coordinates.isdisjoint(
+                {tuple(point) for point in all_route_coordinates}
+            ),
+            "Unassigned and ambiguous pings must never be connected into trip routes.",
+        )
+
+        clusters = {
+            child.layer_name: child
+            for child in map_object._children.values()
+            if isinstance(child, MarkerCluster)
+        }
+        self.assertIn("Unassigned GPS pings (2)", clusters)
+        self.assertIn("Ambiguous GPS pings (1)", clusters)
+
+        unassigned_markers = [
+            child
+            for child in clusters["Unassigned GPS pings (2)"]._children.values()
+            if isinstance(child, folium.Marker)
+        ]
+        ambiguous_markers = [
+            child
+            for child in clusters["Ambiguous GPS pings (1)"]._children.values()
+            if isinstance(child, folium.Marker)
+        ]
+        self.assertEqual(len(unassigned_markers), 2)
+        self.assertEqual(len(ambiguous_markers), 1)
+
+        self.assertTrue(
+            any(
+                isinstance(child, folium.LayerControl)
+                for child in map_object._children.values()
+            ),
+            "The map must expose independent trip layers through LayerControl.",
+        )
+
+        expected_metrics = {
+            "Trips identified": 4,
+            "GPS pings": len(expected_selected_ping_ids),
+            "Unassigned / ambiguous": 3,
+        }
+        self.assertEqual(dict(metrics), expected_metrics)
+
+        table = captured["table"]
+        self.assertEqual(
+            list(table.columns),
+            [
+                "ping_id",
+                "ts",
+                "trip_id",
+                "association",
+                "speed_kph",
+                "heading_deg",
+                "longitude",
+                "latitude",
+            ],
+        )
+        self.assertEqual(
+            table["ping_id"].tolist(),
+            [item["ping_id"] for item in ordered_items],
+            "The table must contain every selected ping exactly once in time order.",
+        )
+        table_by_ping = table.set_index("ping_id")
+        self.assertEqual(
+            table_by_ping.loc[ping_ambiguous["ping_id"], "association"],
+            "Ambiguous",
+        )
+        self.assertEqual(
+            table_by_ping.loc[
+                unassigned_between_trips["ping_id"], "association"
+            ],
+            "Unassigned",
+        )
+        self.assertEqual(
+            int(table_by_ping.loc[ping_a_start["ping_id"], "trip_id"]),
+            trip_a["trip_id"],
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("multiple trip intervals", warnings[0])
+        self.assertEqual(len(infos), 1)
+        self.assertIn("2 GPS pings do not fall inside", infos[0])
+
+    def test_99_issue44_trip_selector_rounding_and_vehicle_reset(self):
+        """Trip selection must fill the minute-granularity UTC interval safely."""
+        from datetime import date, time
+        from types import SimpleNamespace
+
+        breadcrumb = self._load_issue44_breadcrumb_module()
+
+        trip = {
+            "trip_id": 7001,
+            "start_ts": "2032-05-20T09:16:12.500Z",
+            "end_ts": "2032-05-20T09:20:03.250Z",
+        }
+        state = {
+            "breadcrumb_trip": trip,
+            "breadcrumb_result": {"stale": True},
+        }
+        breadcrumb.st = SimpleNamespace(session_state=state)
+
+        breadcrumb.fill_interval_from_trip()
+
+        self.assertEqual(state["breadcrumb_start_date"], date(2032, 5, 20))
+        self.assertEqual(state["breadcrumb_start_time"], time(9, 16))
+        self.assertEqual(state["breadcrumb_end_date"], date(2032, 5, 20))
+        self.assertEqual(state["breadcrumb_end_time"], time(9, 21))
+        self.assertIsNone(
+            state["breadcrumb_result"],
+            "Changing the selected trip must invalidate the previous breadcrumb.",
+        )
+
+        state["breadcrumb_result"] = {"stale": True}
+        breadcrumb.reset_trip()
+        self.assertIsNone(state["breadcrumb_trip"])
+        self.assertIsNone(state["breadcrumb_result"])
+
+    def test_100_issue44_empty_breadcrumb_does_not_render_stale_map(self):
+        """An empty interval must show a warning and must not render a map/table."""
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        breadcrumb = self._load_issue44_breadcrumb_module()
+        warnings = []
+        fake_streamlit = SimpleNamespace(
+            subheader=lambda *args, **kwargs: None,
+            caption=lambda *args, **kwargs: None,
+            warning=lambda message, *args, **kwargs: warnings.append(message),
+            info=lambda *args, **kwargs: None,
+            columns=lambda count: [],
+            metric=lambda *args, **kwargs: None,
+            dataframe=lambda *args, **kwargs: self.fail(
+                "Empty GPS history must not render a stale table."
+            ),
+        )
+
+        with (
+            patch.object(breadcrumb, "st", fake_streamlit),
+            patch.object(
+                breadcrumb,
+                "create_base_map",
+                side_effect=AssertionError(
+                    "Empty GPS history must not create a map."
+                ),
+            ),
+            patch.object(
+                breadcrumb,
+                "st_folium",
+                side_effect=AssertionError(
+                    "Empty GPS history must not render a map."
+                ),
+            ),
+        ):
+            breadcrumb.render_breadcrumb({
+                "plate_number": "EMPTY-TEST",
+                "start": datetime(2032, 5, 20, 12, 0, tzinfo=timezone.utc),
+                "end": datetime(2032, 5, 20, 13, 0, tzinfo=timezone.utc),
+                "items": [],
+                "trips": [],
+            })
+
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("No GPS records were found", warnings[0])
+
+    def test_101_issue44_frontend_loaders_enforce_full_pagination_and_cache(self):
+        """Vehicle/trip/ping loaders must continue until every page is collected."""
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        breadcrumb = self._load_issue44_breadcrumb_module()
+
+        class PagedClient:
+            def __init__(self):
+                self.vehicle_offsets = []
+                self.trip_offsets = []
+                self.ping_offsets = []
+                self.ping_params = []
+
+            def get_vehicles(self, limit=100, offset=0):
+                self.vehicle_offsets.append(offset)
+                records = [
+                    {"vehicle_id": index, "plate_number": f"PAGE-{index}"}
+                    for index in range(1, 102)
+                ]
+                return {
+                    "items": records[offset:offset + limit],
+                    "count": len(records),
+                }
+
+            def get_vehicle_trips(self, vehicle_id, limit=100, offset=0):
+                self.trip_offsets.append(offset)
+                records = [
+                    {
+                        "trip_id": index,
+                        "vehicle_id": vehicle_id,
+                        "start_ts": "2032-05-20T12:00:00Z",
+                        "end_ts": "2032-05-20T13:00:00Z",
+                    }
+                    for index in range(1, 102)
+                ]
+                return {
+                    "items": records[offset:offset + limit],
+                    "count": len(records),
+                }
+
+            def get(self, path, params=None):
+                self.ping_offsets.append(params["offset"])
+                self.ping_params.append((path, dict(params)))
+                records = [{"ping_id": index} for index in range(1, 1002)]
+                offset = params["offset"]
+                limit = params["limit"]
+                return {
+                    "items": records[offset:offset + limit],
+                    "count": len(records),
+                }
+
+        client = PagedClient()
+        breadcrumb.st = SimpleNamespace(session_state={})
+
+        with patch.object(
+            breadcrumb,
+            "get_authenticated_client",
+            return_value=client,
+        ):
+            vehicles = breadcrumb.load_vehicles()
+            vehicles_cached = breadcrumb.load_vehicles()
+
+            trips = breadcrumb.load_vehicle_trips(23)
+            trips_cached = breadcrumb.load_vehicle_trips(23)
+
+            pings = breadcrumb.load_breadcrumb(
+                23,
+                datetime(2032, 5, 20, 12, 0, tzinfo=timezone.utc),
+                datetime(2032, 5, 20, 13, 0, tzinfo=timezone.utc),
+            )
+
+        self.assertEqual(len(vehicles), 101)
+        self.assertEqual(vehicles_cached, vehicles)
+        self.assertEqual(client.vehicle_offsets, [0, 100])
+        self.assertEqual(len(trips), 101)
+        self.assertEqual(trips_cached, trips)
+        self.assertEqual(client.trip_offsets, [0, 100])
+        self.assertEqual(len(pings), 1001)
+        self.assertEqual(client.ping_offsets, [0, 1000])
+        self.assertEqual(
+            client.ping_params[0][0],
+            "/api/v1/vehicles/23/pings",
+            "The current frontend must reuse the existing vehicle-pings endpoint.",
+        )
+        self.assertEqual(client.ping_params[0][1]["from_ts"], "2032-05-20T12:00:00Z")
+        self.assertEqual(client.ping_params[0][1]["to_ts"], "2032-05-20T13:00:00Z")
+        self.assertEqual(client.ping_params[0][1]["limit"], 1000)
+        self.assertEqual(client.ping_params[1][1]["offset"], 1000)
+
+
+    def test_102_issue44_rejects_invalid_ui_interval_before_fetch(self):
+        """The page must reject start >= end without making an API request."""
+        from datetime import date, time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        breadcrumb = self._load_issue44_breadcrumb_module()
+        vehicle = {
+            "vehicle_id": 9001,
+            "plate_number": "INVALID-INTERVAL",
+        }
+        state = {
+            "breadcrumb_start_date": date(2032, 5, 20),
+            "breadcrumb_start_time": time(12, 0),
+            "breadcrumb_end_date": date(2032, 5, 20),
+            "breadcrumb_end_time": time(12, 0),
+        }
+        errors = []
+
+        class DummyContext:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        fake_streamlit = SimpleNamespace(
+            session_state=state,
+            title=lambda *args, **kwargs: None,
+            write=lambda *args, **kwargs: None,
+            spinner=lambda *args, **kwargs: DummyContext(),
+            selectbox=lambda label, options, **kwargs: (
+                vehicle if label == "Vehicle" else None
+            ),
+            form=lambda *args, **kwargs: DummyContext(),
+            columns=lambda count: [DummyContext() for _ in range(count)],
+            date_input=lambda label, key: state[key],
+            time_input=lambda label, key, **kwargs: state[key],
+            form_submit_button=lambda *args, **kwargs: True,
+            error=lambda message: errors.append(message),
+        )
+
+        with (
+            patch.object(breadcrumb, "st", fake_streamlit),
+            patch.object(breadcrumb, "load_vehicles", return_value=[vehicle]),
+            patch.object(breadcrumb, "load_vehicle_trips", return_value=[]),
+            patch.object(
+                breadcrumb,
+                "load_breadcrumb",
+                side_effect=AssertionError(
+                    "Invalid intervals must be rejected before querying GPS history."
+                ),
+            ),
+            patch.object(
+                breadcrumb,
+                "render_breadcrumb",
+                side_effect=AssertionError(
+                    "Invalid intervals must not render a breadcrumb."
+                ),
+            ),
+        ):
+            breadcrumb.render()
+
+        self.assertEqual(
+            errors,
+            ["The start time must be before the end time."],
+        )
+        self.assertIsNone(state["breadcrumb_result"])
+
+
     # -------------------------------------------------------
     # Final Road Segment database preservation
     # -------------------------------------------------------

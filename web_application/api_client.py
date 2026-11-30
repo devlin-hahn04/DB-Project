@@ -250,6 +250,28 @@ class APIClient:
             },
         )
 
+
+    def get_vehicle_pings(
+        self,
+        vehicle_id: int,
+        from_ts: str,
+        to_ts: str,
+        limit: int = 1000,
+        offset: int = 0,
+    ):
+        """Retrieve a vehicle's GPS pings for a time interval."""
+
+        return self.get(
+            f"/api/v1/vehicles/{vehicle_id}/pings",
+            params={
+                "from_ts": from_ts,
+                "to_ts": to_ts,
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+
     def get_vehicle_breadcrumb(
         self,
         vehicle_id: int,
