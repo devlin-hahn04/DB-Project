@@ -201,3 +201,93 @@ class APIClient:
             "/api/v1/road-segments/geojson",
             params=params,
         )
+
+    def get_latest_pings_geojson(
+        self,
+        bbox: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ):
+        """Retrieve the latest ping of every vehicle as GeoJSON."""
+
+        params = {
+            "limit": limit,
+            "offset": offset,
+        }
+
+        if bbox:
+            params["bbox"] = bbox
+
+        return self.get(
+            "/api/v1/location-pings/latest",
+            params=params,
+        )
+
+    def get_vehicles(self, limit: int = 100, offset: int = 0):
+        """Retrieve a page of vehicles."""
+
+        return self.get(
+            "/api/v1/vehicles",
+            params={
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+    def get_vehicle_trips(
+        self,
+        vehicle_id: int,
+        limit: int = 100,
+        offset: int = 0,
+    ):
+        """Retrieve a page of trips for a vehicle."""
+
+        return self.get(
+            f"/api/v1/vehicles/{vehicle_id}/trips",
+            params={
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+
+    def get_vehicle_pings(
+        self,
+        vehicle_id: int,
+        from_ts: str,
+        to_ts: str,
+        limit: int = 1000,
+        offset: int = 0,
+    ):
+        """Retrieve a vehicle's GPS pings for a time interval."""
+
+        return self.get(
+            f"/api/v1/vehicles/{vehicle_id}/pings",
+            params={
+                "from_ts": from_ts,
+                "to_ts": to_ts,
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+
+    def get_vehicle_breadcrumb(
+        self,
+        vehicle_id: int,
+        from_ts: str,
+        to_ts: str,
+        limit: int = 1000,
+        offset: int = 0,
+    ):
+        """Retrieve a vehicle's GPS history for a time interval."""
+
+        return self.get(
+            f"/api/v1/vehicles/{vehicle_id}/breadcrumb",
+            params={
+                "from_ts": from_ts,
+                "to_ts": to_ts,
+                "limit": limit,
+                "offset": offset,
+            },
+        )

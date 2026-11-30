@@ -18,6 +18,8 @@ from views import register
 from views import dashboard
 from views import parking_areas
 from views import road_segments
+from views import latest_pings
+from views import breadcrumb
 
 
 st.set_page_config(
@@ -64,7 +66,13 @@ def render_protected_navigation():
 
         page = st.radio(
             "Navigation",
-            ["Dashboard", "Parking Areas", "Road Segments"],
+            [
+                "Dashboard",
+                "Parking Areas",
+                "Road Segments",
+                "Latest Vehicle Pings",
+                "Vehicle Breadcrumb",
+            ],
             key="protected_navigation",
         )
 
@@ -82,6 +90,12 @@ def render_protected_navigation():
 
     elif page == "Road Segments":
         road_segments.render()
+
+    elif page == "Latest Vehicle Pings":
+        latest_pings.render()
+
+    elif page == "Vehicle Breadcrumb":
+        breadcrumb.render()
 
 
 def main():
