@@ -159,3 +159,45 @@ class APIClient:
         """Retrieve information about the authenticated user."""
 
         return self.get("/api/v1/auth/me")
+
+    def get_parking_areas_geojson(
+        self,
+        bbox: str | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ):
+        """Retrieve parking areas as a GeoJSON FeatureCollection."""
+
+        params = {
+            "limit": limit,
+            "offset": offset,
+        }
+
+        if bbox:
+            params["bbox"] = bbox
+
+        return self.get(
+            "/api/v1/parking-areas/geojson",
+            params=params,
+        )
+
+    def get_road_segments_geojson(
+        self,
+        bbox: str | None = None,
+        limit: int = 15000,
+        offset: int = 0,
+    ):
+        """Retrieve road segments as a GeoJSON FeatureCollection."""
+
+        params = {
+            "limit": limit,
+            "offset": offset,
+        }
+
+        if bbox:
+            params["bbox"] = bbox
+
+        return self.get(
+            "/api/v1/road-segments/geojson",
+            params=params,
+        )
