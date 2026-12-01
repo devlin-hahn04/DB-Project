@@ -291,3 +291,10 @@ class APIClient:
                 "offset": offset,
             },
         )
+
+    def get_daily_ping_counts(self):
+        """Retrieve aggregated daily location ping counts."""
+
+        return self.get(
+            "/api/v1/analytics/daily-ping-counts"
+        )
