@@ -80,7 +80,7 @@ def render_protected_navigation():
 
         st.divider()
 
-        if st.button("Logout", use_container_width=True):
+        if st.button("Logout", width="stretch"):
             logout()
             st.rerun()
 

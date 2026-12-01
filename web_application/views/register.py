@@ -34,7 +34,7 @@ def render():
 
         submitted = st.form_submit_button(
             "Register",
-            use_container_width=True,
+            width="stretch",
         )
 
     if submitted:

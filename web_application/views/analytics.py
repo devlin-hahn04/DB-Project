@@ -1,5 +1,6 @@
 """Daily location ping analytics interface."""
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -114,31 +115,78 @@ def render_chart(df):
         key="daily_ping_chart_type",
     )
 
+    chart_df = df.copy()
+
+    chart_df["date"] = pd.to_datetime(
+        chart_df["date"],
+        utc=True,
+    )
+
+    chart_df["formatted_date"] = chart_df["date"].dt.strftime(
+        "%b %d, %Y"
+    )
+
+    base_chart = alt.Chart(chart_df).encode(
+        x=alt.X(
+            "date:T",
+            title="Date (UTC)",
+            scale=alt.Scale(type="utc"),
+            axis=alt.Axis(
+                format="%b %d, %Y",
+                labelAngle=-45,
+                labelOverlap="greedy",
+                tickCount=10,
+            ),
+        ),
+        y=alt.Y(
+            "count:Q",
+            title="Number of Pings",
+            scale=alt.Scale(zero=True),
+            axis=alt.Axis(format=",d"),
+        ),
+        tooltip=[
+            alt.Tooltip(
+                "formatted_date:N",
+                title="Date (UTC)",
+            ),
+            alt.Tooltip(
+                "count:Q",
+                title="Number of Pings",
+                format=",d",
+            ),
+        ],
+    )
+
     if chart_type == "Bar Chart":
-        st.bar_chart(
-            df,
-            x="date",
-            y="count",
-            x_label="Date",
-            y_label="Number of Pings",
-            height=450,
-        )
+        chart = base_chart.mark_bar()
 
     else:
-        st.line_chart(
-            df,
-            x="date",
-            y="count",
-            x_label="Date",
-            y_label="Number of Pings",
-            height=450,
+        chart = base_chart.mark_line(
+            point=True,
         )
+
+    chart = chart.properties(
+        height=450,
+    )
+
+    st.altair_chart(
+        chart,
+        width="stretch",
+        theme="streamlit",
+    )
 
     st.caption(
         "Each data point represents the total number of "
         "location pings recorded during a UTC calendar day. "
         "Only dates returned by the API are included."
     )
+
+    if chart_type == "Line Chart":
+        st.caption(
+            "Lines connect recorded observations. "
+            "Dates without records are not assigned "
+            "estimated or zero values."
+        )
 
 
 def render_table(df):
@@ -162,7 +210,7 @@ def render_table(df):
     st.dataframe(
         display_df,
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
 
     st.caption(
