@@ -20,6 +20,7 @@ from views import parking_areas
 from views import road_segments
 from views import latest_pings
 from views import breadcrumb
+from views import analytics
 
 
 st.set_page_config(
@@ -72,6 +73,7 @@ def render_protected_navigation():
                 "Road Segments",
                 "Latest Vehicle Pings",
                 "Vehicle Breadcrumb",
+                "Daily Ping Analytics",
             ],
             key="protected_navigation",
         )
@@ -96,6 +98,9 @@ def render_protected_navigation():
 
     elif page == "Vehicle Breadcrumb":
         breadcrumb.render()
+
+    elif page == "Daily Ping Analytics":
+        analytics.render()
 
 
 def main():
