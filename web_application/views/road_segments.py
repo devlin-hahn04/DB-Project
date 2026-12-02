@@ -8,9 +8,12 @@ from streamlit_folium import st_folium
 from api_client import APIError
 from auth import get_authenticated_client
 from map_utils import (
+    add_bbox_draw_control,
     bbox_to_param,
     create_base_map,
+    get_bbox_map_key,
     get_selected_properties,
+    process_drawn_bbox,
     render_bbox_form,
 )
 
@@ -74,8 +77,8 @@ def render():
 
     st.write(
         "Road segments from the REST API. Click a road on the map to "
-        "see its street name and speed limit, or filter them with a "
-        "bounding box."
+        "see its street name and speed limit. Filter road segments "
+        "by entering coordinates or drawing a rectangle on the map."
     )
 
     bbox = render_bbox_form("road_segments")
@@ -93,6 +96,8 @@ def render():
     # The map and the table are built from the same features,
     # so they always contain exactly the same records.
     road_map = create_base_map(bbox)
+
+    add_bbox_draw_control(road_map)
 
     if features:
         folium.GeoJson(
@@ -122,18 +127,36 @@ def render():
     map_col, details_col = st.columns([3, 1])
 
     with map_col:
+        st.caption(
+            "Use the rectangle tool on the map to draw "
+            "a bounding box. Drawing a new rectangle replaces "
+            "the active filter."
+        )
+
         map_state = st_folium(
             road_map,
-            key="road_segments_map",
+            key=get_bbox_map_key("road_segments"),
             height=550,
             width="stretch",
-            returned_objects=["last_active_drawing"],
+            returned_objects=[
+                "last_active_drawing",
+                "all_drawings",
+            ],
+        )
+
+        process_drawn_bbox(
+            "road_segments",
+            map_state,
         )
 
     with details_col:
         st.subheader("Selected road segment")
 
-        selected = get_selected_properties(map_state)
+        selected = get_selected_properties(
+            map_state,
+            features,
+            "road_id",
+        )
 
         if selected is None:
             st.info("Click a road segment on the map.")

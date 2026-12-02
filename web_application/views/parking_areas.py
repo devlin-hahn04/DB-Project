@@ -8,9 +8,12 @@ from streamlit_folium import st_folium
 from api_client import APIError
 from auth import get_authenticated_client
 from map_utils import (
+    add_bbox_draw_control,
     bbox_to_param,
     create_base_map,
+    get_bbox_map_key,
     get_selected_properties,
+    process_drawn_bbox,
     render_bbox_form,
 )
 
@@ -67,8 +70,8 @@ def render():
 
     st.write(
         "Parking areas from the REST API. Click a parking area on the "
-        "map to see its ID and capacity, or filter them with a "
-        "bounding box."
+        "map to see its ID and capacity. Filter parking areas by "
+        "entering coordinates or drawing a rectangle on the map."
     )
 
     bbox = render_bbox_form("parking_areas")
@@ -84,6 +87,8 @@ def render():
     st.write(f"Showing **{len(features)}** parking areas.")
 
     parking_map = create_base_map(bbox)
+
+    add_bbox_draw_control(parking_map)
 
     if features:
         folium.GeoJson(
@@ -115,18 +120,36 @@ def render():
     map_col, details_col = st.columns([3, 1])
 
     with map_col:
+        st.caption(
+            "Use the rectangle tool on the map to draw "
+            "a bounding box. Drawing a new rectangle replaces "
+            "the active filter."
+        )
+
         map_state = st_folium(
             parking_map,
-            key="parking_areas_map",
+            key=get_bbox_map_key("parking_areas"),
             height=550,
             width="stretch",
-            returned_objects=["last_active_drawing"],
+            returned_objects=[
+                "last_active_drawing",
+                "all_drawings",
+            ],
+        )
+
+        process_drawn_bbox(
+            "parking_areas",
+            map_state,
         )
 
     with details_col:
         st.subheader("Selected parking area")
 
-        selected = get_selected_properties(map_state)
+        selected = get_selected_properties(
+            map_state,
+            features,
+            "parking_area_id",
+        )
 
         if selected is None:
             st.info("Click a parking area on the map.")

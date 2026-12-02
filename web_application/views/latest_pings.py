@@ -14,8 +14,11 @@ from streamlit_folium import st_folium
 from api_client import APIError
 from auth import get_authenticated_client
 from map_utils import (
+    add_bbox_draw_control,
     bbox_to_param,
     create_base_map,
+    get_bbox_map_key,
+    process_drawn_bbox,
     render_bbox_form,
 )
 
@@ -195,6 +198,8 @@ def create_latest_pings_map(features, bbox):
 
     pings_map = create_base_map(bbox)
 
+    add_bbox_draw_control(pings_map)
+
     vehicle_cluster = MarkerCluster(
         name="Vehicles",
         options={
@@ -349,7 +354,9 @@ def render():
     st.write(
         "The most recent location of every vehicle. "
         "Nearby vehicles are grouped together. Zoom in or "
-        "click a cluster to inspect individual vehicles."
+        "click a cluster to inspect individual vehicles. "
+        "Filter vehicle locations by entering coordinates "
+        "or drawing a rectangle on the map."
     )
 
     # -----------------------------------------------------
@@ -428,17 +435,28 @@ def render():
     map_col, details_col = st.columns([3, 1])
 
     with map_col:
+        st.caption(
+            "Use the rectangle tool on the map to draw "
+            "a bounding box. Drawing a new rectangle replaces "
+            "the active filter."
+        )
+
         pings_map = create_latest_pings_map(
             features,
             bbox,
         )
 
-        st_folium(
+        map_state = st_folium(
             pings_map,
-            key="latest_pings_map",
+            key=get_bbox_map_key("latest_pings"),
             height=550,
             width="stretch",
-            returned_objects=[],
+            returned_objects=["all_drawings"],
+        )
+
+        process_drawn_bbox(
+            "latest_pings",
+            map_state,
         )
 
     with details_col:
